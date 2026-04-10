@@ -17,6 +17,20 @@ except ImportError:
     from PySide2.QtCore import Qt
 
 
+# Search mode identifiers used by the space-prefix mapping preference.
+MODE_ANCHORED_FUZZY = "anchored_fuzzy"
+MODE_NON_ANCHORED_FUZZY = "non_anchored_fuzzy"
+MODE_CONSECUTIVE = "consecutive"
+
+VALID_MODES = {MODE_ANCHORED_FUZZY, MODE_NON_ANCHORED_FUZZY, MODE_CONSECUTIVE}
+
+DEFAULT_SPACE_MODE_ORDER = [
+    MODE_ANCHORED_FUZZY,       # 0 spaces (default)
+    MODE_NON_ANCHORED_FUZZY,   # 1 space
+    MODE_CONSECUTIVE,          # 2 spaces
+]
+
+
 class TabTabTabPlugin:
     def get_items(self):
         """Return list of {'menuobj': ..., 'menupath': str} dicts."""
@@ -281,7 +295,7 @@ class NodeWeights(object):
 
 
 class NodeModel(QtCore.QAbstractListModel):
-    def __init__(self, mlist, weights, num_items=18, filtertext="", icon_fn=None, color_fn=None):
+    def __init__(self, mlist, weights, num_items=18, filtertext="", icon_fn=None, color_fn=None, space_mode_order=None):
         super(NodeModel, self).__init__()
 
         self.weights = weights
@@ -291,6 +305,13 @@ class NodeModel(QtCore.QAbstractListModel):
         self._filtertext = filtertext
         self._icon_fn = icon_fn if icon_fn is not None else (lambda obj: None)
         self._color_fn = color_fn if color_fn is not None else (lambda obj: (None, None))
+
+        if (space_mode_order is not None
+                and len(space_mode_order) == 3
+                and all(m in VALID_MODES for m in space_mode_order)):
+            self._space_mode_order = list(space_mode_order)
+        else:
+            self._space_mode_order = list(DEFAULT_SPACE_MODE_ORDER)
 
         # _items is the list of objects to be shown, update sets this
         self._items = []
@@ -311,22 +332,34 @@ class NodeModel(QtCore.QAbstractListModel):
         force_non_anchored = False
         force_consecutive = False
 
-        # Two leading spaces: non-fuzzy (consecutive substring) search, non-anchored
+        # Determine space-prefix level (0, 1, or 2 leading spaces)
         if filtertext.startswith('  '):
-            anchored = False
-            force_consecutive = True
+            space_level = 2
             filtertext = filtertext[2:]
-        # One leading space: non-anchored fuzzy search
         elif filtertext.startswith(' '):
-            anchored = False
+            space_level = 1
             filtertext = filtertext[1:]
         # * or [ prefix: non-anchored fuzzy (legacy shortcuts, unchanged)
         elif filtertext.startswith('*') or filtertext.startswith('['):
+            space_level = None
             anchored = False
             filtertext = filtertext.replace("*", "", 1)
             if filtertext.startswith('*'):
                 force_non_anchored = True
             filtertext = filtertext.replace("*", "")
+        else:
+            space_level = 0
+
+        # Apply mode from the configurable space-prefix mapping
+        if space_level is not None:
+            mode = self._space_mode_order[space_level]
+            if mode == MODE_ANCHORED_FUZZY:
+                anchored = True
+            elif mode == MODE_NON_ANCHORED_FUZZY:
+                anchored = False
+            elif mode == MODE_CONSECUTIVE:
+                anchored = False
+                force_consecutive = True
 
         scored_a = []
         scored_b = []
@@ -339,12 +372,16 @@ class NodeModel(QtCore.QAbstractListModel):
             if force_non_anchored:
                 search_string = search_string[1:]
 
+            shortcut = n.get('shortcut')
+            display_text = "%s (%s)" % (uiname, shortcut) if shortcut else uiname
+
             if consec_find(filtertext, search_string, anchored):
                 # Matches, get weighting and add to list of stuff
                 score = self.weights.get(n['menupath'])
 
                 scored_a.append({
                     'text': uiname,
+                    'display_text': display_text,
                     'menupath': n['menupath'],
                     'menuobj': n['menuobj'],
                     'score': score,
@@ -356,6 +393,7 @@ class NodeModel(QtCore.QAbstractListModel):
 
                 scored_b.append({
                     'text': uiname,
+                    'display_text': display_text,
                     'menupath': n['menupath'],
                     'menuobj': n['menuobj'],
                     'score': score,
@@ -374,9 +412,8 @@ class NodeModel(QtCore.QAbstractListModel):
 
     def data(self, index, role=Qt.DisplayRole):
         if role == Qt.DisplayRole:
-            # Return text to display
-            raw = self._items[index.row()]['text']
-            return raw
+            item = self._items[index.row()]
+            return item.get('display_text', item['text'])
 
         elif role == Qt.DecorationRole:
             icon = self._icon_fn(self._items[index.row()]['menuobj'])
@@ -481,23 +518,24 @@ class _ItemDelegate(QtWidgets.QStyledItemDelegate):
         left_block_color = index.data(Qt.UserRole)  # solid colour block, or None
         icon = index.data(Qt.DecorationRole)
         has_icon = isinstance(icon, QtGui.QIcon) and not icon.isNull()
-        has_left_block = left_block_color is not None or has_icon
 
-        text_left = rect.left() + (self._icon_w + 6 if has_left_block else 4)
+        # Always reserve the left block space — text is always indented the same amount.
+        text_left = rect.left() + self._icon_w + 6
         text_rect = QtCore.QRect(text_left, rect.top(), rect.right() - text_left, rect.height())
 
         # 1. Tinted background wash — from the right edge of the left block to
         # the end of the row, so there is no uncoloured gap before the text.
         bg_brush = index.data(Qt.BackgroundRole)
         if bg_brush is not None:
-            bg_left = rect.left() + (self._icon_w if has_left_block else 0)
+            bg_left = rect.left() + self._icon_w
             bg_rect = QtCore.QRect(bg_left, rect.top(), rect.right() - bg_left, rect.height())
             painter.fillRect(bg_rect, bg_brush)
 
-        # 2. Left icon column: solid colour block as background, then QIcon on top
-        if left_block_color is not None:
-            icon_rect = QtCore.QRect(rect.left(), rect.top(), self._icon_w, rect.height())
-            painter.fillRect(icon_rect, left_block_color)
+        # 2. Left icon column: solid colour block as background (neutral grey when no colour),
+        # then QIcon on top.
+        icon_rect = QtCore.QRect(rect.left(), rect.top(), self._icon_w, rect.height())
+        block_fill = left_block_color if left_block_color is not None else QtGui.QColor(50, 50, 50)
+        painter.fillRect(icon_rect, block_fill)
         if has_icon:
             icon_size = min(self._icon_w, rect.height()) - 4
             icon_x = rect.left() + (self._icon_w - icon_size) // 2
@@ -520,7 +558,7 @@ class _ItemDelegate(QtWidgets.QStyledItemDelegate):
 
 
 class TabTabTabWidget(QtWidgets.QDialog):
-    def __init__(self, plugin, parent=None, winflags=None):
+    def __init__(self, plugin, parent=None, winflags=None, space_mode_order=None):
         super(TabTabTabWidget, self).__init__(parent=parent)
         if winflags is not None:
             self.setWindowFlags(winflags)
@@ -537,7 +575,7 @@ class TabTabTabWidget(QtWidgets.QDialog):
         items = plugin.get_items()
 
         # List of stuff, and associated model
-        self.things_model = NodeModel(items, weights=self.weights, icon_fn=plugin.get_icon, color_fn=plugin.get_color)
+        self.things_model = NodeModel(items, weights=self.weights, icon_fn=plugin.get_icon, color_fn=plugin.get_color, space_mode_order=space_mode_order)
         self.things = QtWidgets.QListView()
         self.things.setModel(self.things_model)
         self.things.setUniformItemSizes(True)
@@ -599,7 +637,12 @@ class TabTabTabWidget(QtWidgets.QDialog):
 
         # Get cursor position, and screen dimensions on active screen
         cursor = QtGui.QCursor().pos()
-        screen = self.screen().geometry()
+        screen_obj = None
+        if hasattr(QtWidgets.QApplication, 'screenAt'):
+            screen_obj = QtWidgets.QApplication.screenAt(cursor)
+        if screen_obj is None:
+            screen_obj = self.screen()
+        screen = screen_obj.geometry()
 
         # Get window position so cursor is just over text input
         xpos = cursor.x() - (self.width() / 2)
@@ -707,7 +750,7 @@ class TabTabTabWidget(QtWidgets.QDialog):
 _tabtabtab_instance = None
 
 
-def launch(plugin):
+def launch(plugin, space_mode_order=None):
     global _tabtabtab_instance
 
     if _tabtabtab_instance is not None:
@@ -716,6 +759,10 @@ def launch(plugin):
         # function and disappers instantly. This seems like a
         # reasonable "workaround"
         try:
+            # Update space mode order on reuse so pref changes take
+            # effect without restarting the host application.
+            if space_mode_order is not None:
+                _tabtabtab_instance.things_model._space_mode_order = list(space_mode_order)
             _tabtabtab_instance.under_cursor()
             _tabtabtab_instance.show()
             _tabtabtab_instance.raise_()
@@ -723,7 +770,7 @@ def launch(plugin):
         except ReferenceError:
             _tabtabtab_instance = None
 
-    t = TabTabTabWidget(plugin, winflags=Qt.FramelessWindowHint)
+    t = TabTabTabWidget(plugin, winflags=Qt.FramelessWindowHint, space_mode_order=space_mode_order)
 
     # Make dialog appear under cursor, as Nuke's builtin one does
     t.under_cursor()
