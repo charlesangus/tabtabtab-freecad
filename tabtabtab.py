@@ -17,6 +17,20 @@ except ImportError:
     from PySide2.QtCore import Qt
 
 
+# Search mode identifiers used by the space-prefix mapping preference.
+MODE_ANCHORED_FUZZY = "anchored_fuzzy"
+MODE_NON_ANCHORED_FUZZY = "non_anchored_fuzzy"
+MODE_CONSECUTIVE = "consecutive"
+
+VALID_MODES = {MODE_ANCHORED_FUZZY, MODE_NON_ANCHORED_FUZZY, MODE_CONSECUTIVE}
+
+DEFAULT_SPACE_MODE_ORDER = [
+    MODE_ANCHORED_FUZZY,       # 0 spaces (default)
+    MODE_NON_ANCHORED_FUZZY,   # 1 space
+    MODE_CONSECUTIVE,          # 2 spaces
+]
+
+
 class TabTabTabPlugin:
     def get_items(self):
         """Return list of {'menuobj': ..., 'menupath': str} dicts."""
@@ -51,6 +65,16 @@ class TabTabTabPlugin:
         Either element may be None to suppress that part of the colouring.
         """
         return (None, None)
+
+    def invalidate_cache(self):
+        """Optional hook called after the popup closes so the next get_items()
+        and get_color() return fresh data.
+
+        Override to drop any plugin-side caches (e.g., a recursive menu walk
+        or per-class colour memoisation). Default is a no-op for plugins that
+        don't cache.
+        """
+        pass
 
 
 def _normalize_qt_item_name(item):
@@ -281,7 +305,7 @@ class NodeWeights(object):
 
 
 class NodeModel(QtCore.QAbstractListModel):
-    def __init__(self, mlist, weights, num_items=18, filtertext="", icon_fn=None, color_fn=None):
+    def __init__(self, mlist, weights, num_items=18, filtertext="", icon_fn=None, color_fn=None, space_mode_order=None):
         super(NodeModel, self).__init__()
 
         self.weights = weights
@@ -291,6 +315,13 @@ class NodeModel(QtCore.QAbstractListModel):
         self._filtertext = filtertext
         self._icon_fn = icon_fn if icon_fn is not None else (lambda obj: None)
         self._color_fn = color_fn if color_fn is not None else (lambda obj: (None, None))
+
+        if (space_mode_order is not None
+                and len(space_mode_order) == len(DEFAULT_SPACE_MODE_ORDER)
+                and all(m in VALID_MODES for m in space_mode_order)):
+            self._space_mode_order = list(space_mode_order)
+        else:
+            self._space_mode_order = list(DEFAULT_SPACE_MODE_ORDER)
 
         # _items is the list of objects to be shown, update sets this
         self._items = []
@@ -311,22 +342,34 @@ class NodeModel(QtCore.QAbstractListModel):
         force_non_anchored = False
         force_consecutive = False
 
-        # Two leading spaces: non-fuzzy (consecutive substring) search, non-anchored
+        # Determine space-prefix level (0, 1, or 2 leading spaces)
         if filtertext.startswith('  '):
-            anchored = False
-            force_consecutive = True
+            space_level = 2
             filtertext = filtertext[2:]
-        # One leading space: non-anchored fuzzy search
         elif filtertext.startswith(' '):
-            anchored = False
+            space_level = 1
             filtertext = filtertext[1:]
         # * or [ prefix: non-anchored fuzzy (legacy shortcuts, unchanged)
         elif filtertext.startswith('*') or filtertext.startswith('['):
+            space_level = None
             anchored = False
             filtertext = filtertext.replace("*", "", 1)
             if filtertext.startswith('*'):
                 force_non_anchored = True
             filtertext = filtertext.replace("*", "")
+        else:
+            space_level = 0
+
+        # Apply mode from the configurable space-prefix mapping
+        if space_level is not None:
+            mode = self._space_mode_order[space_level]
+            if mode == MODE_ANCHORED_FUZZY:
+                anchored = True
+            elif mode == MODE_NON_ANCHORED_FUZZY:
+                anchored = False
+            elif mode == MODE_CONSECUTIVE:
+                anchored = False
+                force_consecutive = True
 
         scored_a = []
         scored_b = []
@@ -339,12 +382,16 @@ class NodeModel(QtCore.QAbstractListModel):
             if force_non_anchored:
                 search_string = search_string[1:]
 
+            shortcut = n.get('shortcut')
+            display_text = "%s (%s)" % (uiname, shortcut) if shortcut else uiname
+
             if consec_find(filtertext, search_string, anchored):
                 # Matches, get weighting and add to list of stuff
                 score = self.weights.get(n['menupath'])
 
                 scored_a.append({
                     'text': uiname,
+                    'display_text': display_text,
                     'menupath': n['menupath'],
                     'menuobj': n['menuobj'],
                     'score': score,
@@ -356,6 +403,7 @@ class NodeModel(QtCore.QAbstractListModel):
 
                 scored_b.append({
                     'text': uiname,
+                    'display_text': display_text,
                     'menupath': n['menupath'],
                     'menuobj': n['menuobj'],
                     'score': score,
@@ -374,9 +422,8 @@ class NodeModel(QtCore.QAbstractListModel):
 
     def data(self, index, role=Qt.DisplayRole):
         if role == Qt.DisplayRole:
-            # Return text to display
-            raw = self._items[index.row()]['text']
-            return raw
+            item = self._items[index.row()]
+            return item.get('display_text', item['text'])
 
         elif role == Qt.DecorationRole:
             icon = self._icon_fn(self._items[index.row()]['menuobj'])
@@ -481,23 +528,24 @@ class _ItemDelegate(QtWidgets.QStyledItemDelegate):
         left_block_color = index.data(Qt.UserRole)  # solid colour block, or None
         icon = index.data(Qt.DecorationRole)
         has_icon = isinstance(icon, QtGui.QIcon) and not icon.isNull()
-        has_left_block = left_block_color is not None or has_icon
 
-        text_left = rect.left() + (self._icon_w + 6 if has_left_block else 4)
+        # Always reserve the left block space — text is always indented the same amount.
+        text_left = rect.left() + self._icon_w + 6
         text_rect = QtCore.QRect(text_left, rect.top(), rect.right() - text_left, rect.height())
 
         # 1. Tinted background wash — from the right edge of the left block to
         # the end of the row, so there is no uncoloured gap before the text.
         bg_brush = index.data(Qt.BackgroundRole)
         if bg_brush is not None:
-            bg_left = rect.left() + (self._icon_w if has_left_block else 0)
+            bg_left = rect.left() + self._icon_w
             bg_rect = QtCore.QRect(bg_left, rect.top(), rect.right() - bg_left, rect.height())
             painter.fillRect(bg_rect, bg_brush)
 
-        # 2. Left icon column: solid colour block as background, then QIcon on top
-        if left_block_color is not None:
-            icon_rect = QtCore.QRect(rect.left(), rect.top(), self._icon_w, rect.height())
-            painter.fillRect(icon_rect, left_block_color)
+        # 2. Left icon column: solid colour block as background (neutral grey when no colour),
+        # then QIcon on top.
+        icon_rect = QtCore.QRect(rect.left(), rect.top(), self._icon_w, rect.height())
+        block_fill = left_block_color if left_block_color is not None else QtGui.QColor(50, 50, 50)
+        painter.fillRect(icon_rect, block_fill)
         if has_icon:
             icon_size = min(self._icon_w, rect.height()) - 4
             icon_x = rect.left() + (self._icon_w - icon_size) // 2
@@ -520,7 +568,7 @@ class _ItemDelegate(QtWidgets.QStyledItemDelegate):
 
 
 class TabTabTabWidget(QtWidgets.QDialog):
-    def __init__(self, plugin, parent=None, winflags=None):
+    def __init__(self, plugin, parent=None, winflags=None, space_mode_order=None):
         super(TabTabTabWidget, self).__init__(parent=parent)
         if winflags is not None:
             self.setWindowFlags(winflags)
@@ -537,7 +585,7 @@ class TabTabTabWidget(QtWidgets.QDialog):
         items = plugin.get_items()
 
         # List of stuff, and associated model
-        self.things_model = NodeModel(items, weights=self.weights, icon_fn=plugin.get_icon, color_fn=plugin.get_color)
+        self.things_model = NodeModel(items, weights=self.weights, icon_fn=plugin.get_icon, color_fn=plugin.get_color, space_mode_order=space_mode_order)
         self.things = QtWidgets.QListView()
         self.things.setModel(self.things_model)
         self.things.setUniformItemSizes(True)
@@ -599,7 +647,12 @@ class TabTabTabWidget(QtWidgets.QDialog):
 
         # Get cursor position, and screen dimensions on active screen
         cursor = QtGui.QCursor().pos()
-        screen = self.screen().geometry()
+        screen_obj = None
+        if hasattr(QtWidgets.QApplication, 'screenAt'):
+            screen_obj = QtWidgets.QApplication.screenAt(cursor)
+        if screen_obj is None:
+            screen_obj = self.screen()
+        screen = screen_obj.geometry()
 
         # Get window position so cursor is just over text input
         xpos = cursor.x() - (self.width() / 2)
@@ -659,6 +712,25 @@ class TabTabTabWidget(QtWidgets.QDialog):
         create previously created node (instead of the most popular)
         """
 
+        # Show the widget and focus the input *before* doing any heavy work.
+        # Reloading weights from disk and re-walking the host application's
+        # menus can take 100-400ms; if those run synchronously here, queued
+        # KeyPress events arrive before the line-edit is ready and the user's
+        # first character or two get lost (issue #3). Deferring via
+        # singleShot(0) lets Qt drain pending input events into the now-
+        # focused line-edit before the refresh blocks the GUI thread again.
+        self.input.selectAll()
+        super(TabTabTabWidget, self).show()
+        self.input.setFocus()
+
+        QtCore.QTimer.singleShot(0, self._refresh_after_show)
+
+    def _refresh_after_show(self):
+        """Reload weights and refresh items from the plugin.
+
+        Runs on the next event-loop tick after show() so the user's first
+        keystrokes land in the line-edit even though this work is slow.
+        """
         # Load the weights everytime the panel is shown, to prevent
         # overwritting weights from other instances
         self.weights.load()
@@ -669,16 +741,34 @@ class TabTabTabWidget(QtWidgets.QDialog):
         # Restore selection to the first item, since modelReset clears it
         self.move_selection(where="first")
 
-        # Select all text to allow overwriting
-        self.input.selectAll()
-        self.input.setFocus()
-
-        super(TabTabTabWidget, self).show()
-
     def close(self):
-        """Save weights when closing"""
+        """Save weights, close the dialog, and schedule a belt-and-suspenders
+        cache invalidation + refresh.
+
+        The refresh on show() is the primary freshness mechanism — it walks
+        the plugin's items every open via _refresh_after_show, using the
+        plugin's own cache to skip the walk when nothing has changed. That's
+        adequate for hosts whose indexed items rarely change at runtime
+        (e.g. Nuke's node menus). For hosts where the indexed set changes
+        often during a session (e.g. tabtabtab_anchors indexing live nodes
+        in the script), or where the plugin's cache-validity check might
+        miss something (e.g. a deeply nested submenu install that a shallow
+        fingerprint doesn't sample), this hook ensures the cache is forcibly
+        invalidated and rewalked between every close and the next open.
+        """
         self.weights.save()
         super(TabTabTabWidget, self).close()
+        QtCore.QTimer.singleShot(0, self._refresh_after_close)
+
+    def _refresh_after_close(self):
+        """Force a cache invalidation and a fresh walk in the background
+        after the popup closes. No-op if the user has already reopened the
+        popup before this fires — the show-time refresh will handle it.
+        """
+        if self.isVisible():
+            return
+        self.plugin.invalidate_cache()
+        self.things_model.refresh_items(self.plugin.get_items())
 
     def create(self):
         # Get selected item
@@ -707,33 +797,177 @@ class TabTabTabWidget(QtWidgets.QDialog):
 _tabtabtab_instance = None
 
 
-def launch(plugin):
+def _find_host_main_window():
+    """Return the host application's main window (a QMainWindow), or None.
+
+    Used as the Qt parent of the popup so its lifetime is owned by the
+    host. The host destroys child widgets in defined order during
+    shutdown, which avoids the dangling-wrapper segfault that the old
+    weakref-only pattern (dbr/tabtabtab-nuke#4) was working around.
+    """
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        return None
+    for widget in app.topLevelWidgets():
+        if isinstance(widget, QtWidgets.QMainWindow):
+            return widget
+    return None
+
+
+def _clear_tabtabtab_instance(*_args):
+    global _tabtabtab_instance
+    _tabtabtab_instance = None
+
+
+# Retry budget for preload-only re-parenting. Plugin-load typically runs
+# before the host main window is registered in topLevelWidgets(), but the
+# main window appears within a second or two; ~10s of retries is enough
+# without spinning indefinitely if something genuinely went wrong.
+_REPARENT_RETRY_INTERVAL_MS = 500
+_REPARENT_RETRY_MAX_ATTEMPTS = 20
+
+
+def _try_reparent_preloaded(widget, attempts_remaining):
+    """Re-parent a parentless preloaded `widget` to the host's main window;
+    retry on a timer if the main window isn't in topLevelWidgets() yet.
+
+    Used from preload() to recover when preload runs before the main
+    window has been created. Without this, a session in which the user
+    never invokes the popup leaves the cached instance parentless for
+    the rest of the session — silently losing the parent-owned lifetime
+    that prevents the dbr/tabtabtab-nuke#4 segfault on host shutdown.
+
+    Bails out (no further retries) if the widget has been parented in
+    the meantime (e.g., by launch()'s recovery path), or if the widget
+    has become visible — at that point launch() owns recovery and a
+    re-parent here would disrupt the user's open popup.
+    """
+    try:
+        if widget.parent() is not None:
+            return
+        if widget.isVisible():
+            return
+    except RuntimeError:
+        return
+
+    parent = _find_host_main_window()
+    if parent is not None:
+        widget.setParent(parent, Qt.Dialog | Qt.FramelessWindowHint)
+        return
+
+    if attempts_remaining > 1:
+        QtCore.QTimer.singleShot(
+            _REPARENT_RETRY_INTERVAL_MS,
+            lambda: _try_reparent_preloaded(widget, attempts_remaining - 1),
+        )
+
+
+def _create_tabtabtab_widget(plugin, space_mode_order):
+    parent = _find_host_main_window()
+    # Qt.Dialog keeps the widget a top-level window even with a parent set.
+    # Without it, setWindowFlags(FramelessWindowHint) drops the dialog type
+    # and Qt treats the widget as a child of the parent — which puts it in
+    # the parent's z-stack (so the DAG can cover it) and stops it from
+    # receiving WindowDeactivate (so click-outside no longer closes it).
+    widget = TabTabTabWidget(
+        plugin,
+        parent=parent,
+        winflags=Qt.Dialog | Qt.FramelessWindowHint,
+        space_mode_order=space_mode_order,
+    )
+    widget.destroyed.connect(_clear_tabtabtab_instance)
+    return widget
+
+
+def launch(plugin, space_mode_order=None):
     global _tabtabtab_instance
 
     if _tabtabtab_instance is not None:
-        # TODO: Is there a better way of doing this? If a
-        # TabTabTabWidget is instanced, it goes out of scope at end of
-        # function and disappers instantly. This seems like a
-        # reasonable "workaround"
         try:
+            # Liveness probe before any attribute writes: parent() touches
+            # the underlying C++ object and raises RuntimeError if the
+            # wrapper is dangling, so the except below catches a dead
+            # widget cleanly rather than silently mutating things_model.
+            current_parent = _tabtabtab_instance.parent()
+
+            # Recover from preload-before-main-window: if preload() ran
+            # before the host's main window existed in topLevelWidgets(),
+            # _find_host_main_window() returned None and the cached
+            # instance is parentless — silently re-exposing the on-quit
+            # segfault from dbr/tabtabtab-nuke#4. Re-parent now if the
+            # main window has since appeared. setParent(parent, flags)
+            # also re-applies the window flags, which is required: a
+            # bare setParent on a top-level widget would demote it to a
+            # child of the main window's z-stack.
+            if current_parent is None:
+                rediscovered_parent = _find_host_main_window()
+                if rediscovered_parent is not None:
+                    _tabtabtab_instance.setParent(
+                        rediscovered_parent,
+                        Qt.Dialog | Qt.FramelessWindowHint,
+                    )
+
+            if (space_mode_order is not None
+                    and len(space_mode_order) == len(DEFAULT_SPACE_MODE_ORDER)
+                    and all(m in VALID_MODES for m in space_mode_order)):
+                _tabtabtab_instance.things_model._space_mode_order = list(space_mode_order)
             _tabtabtab_instance.under_cursor()
             _tabtabtab_instance.show()
             _tabtabtab_instance.raise_()
             return
-        except ReferenceError:
+        except RuntimeError:
+            # Defensive: in normal operation the destroyed-signal handler
+            # (_clear_tabtabtab_instance) nulls the global synchronously
+            # when the C++ widget is destroyed, so we should never reach
+            # this branch with a dangling wrapper. Kept in case a
+            # destroyed connection was ever severed or never wired up.
             _tabtabtab_instance = None
 
-    t = TabTabTabWidget(plugin, winflags=Qt.FramelessWindowHint)
+    _tabtabtab_instance = _create_tabtabtab_widget(plugin, space_mode_order)
+    _tabtabtab_instance.under_cursor()
+    _tabtabtab_instance.show()
+    _tabtabtab_instance.raise_()
 
-    # Make dialog appear under cursor, as Nuke's builtin one does
-    t.under_cursor()
 
-    # Show, and make front-most window (mostly for OS X)
-    t.show()
-    t.raise_()
+def preload(plugin, space_mode_order=None):
+    """Eagerly construct the popup widget so the first user invocation hits
+    the warm reuse path inside launch().
 
-    # Keep the TabTabTabWidget alive, but don't keep an extra
-    # reference to it, otherwise Nuke segfaults on exit. Hacky.
-    # https://github.com/dbr/tabtabtab-nuke/issues/4
-    import weakref
-    _tabtabtab_instance = weakref.proxy(t)
+    Idempotent: returns immediately if an instance already exists (either
+    from a previous preload or because the user invoked the popup before
+    the deferred preload ran).
+
+    Construction is ~30-50ms (menu walk + initial NodeModel build). Running
+    that at host-plugin-load time blocks startup and may also race with
+    the host's own menu population, so prefer schedule_preload() which
+    defers via QTimer.singleShot(0, ...).
+    """
+    global _tabtabtab_instance
+    if _tabtabtab_instance is not None:
+        return
+
+    _tabtabtab_instance = _create_tabtabtab_widget(plugin, space_mode_order)
+
+    # If the main window hadn't appeared yet, _create_tabtabtab_widget left
+    # the instance parentless. Schedule background retries so a preload-only
+    # session (user never invokes the popup) still ends up Qt-parented and
+    # benefits from the host-shutdown lifetime guarantee.
+    if _tabtabtab_instance.parent() is None:
+        preloaded_widget = _tabtabtab_instance
+        QtCore.QTimer.singleShot(
+            _REPARENT_RETRY_INTERVAL_MS,
+            lambda: _try_reparent_preloaded(preloaded_widget, _REPARENT_RETRY_MAX_ATTEMPTS),
+        )
+
+
+def schedule_preload(plugin, space_mode_order=None):
+    """Defer preload() to the next event-loop tick.
+
+    Use this from the host's plugin entry point. Deferring guarantees
+    (a) that startup isn't blocked by widget construction and (b) that
+    the host's own menu population is complete before we walk it.
+    """
+    QtCore.QTimer.singleShot(
+        0,
+        lambda: preload(plugin, space_mode_order=space_mode_order),
+    )
